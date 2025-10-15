@@ -1,0 +1,528 @@
+@@ FILE: CLICHATROOM/network.cpp
+procedure NetworkLayer.Serialize(msg: Message) -> ByteArray:
+    Declare buffer as ByteArray
+    buffer <- EmptyByteArray()
+    Define write_int32(v: Integer):
+        Declare netv as Integer
+        netv <- OS.ToNetworkOrder32(v)
+        Declare bytes as ByteArray
+        bytes <- OS.Int32ToBytes(netv)
+        Call OS.AppendBytes(buffer, bytes)
+    end define
+    Define write_int64(v: Long):
+        Declare uv as UnsignedLong
+        uv <- CastToUnsigned(v)
+        For i from 7 downto 0:
+            Declare byte as Byte
+            byte <- (uv >> (i * 8)) AND 0xFF
+            Call OS.AppendByte(buffer, byte)
+        end for
+    end define
+    Define write_string(s: String):
+        Declare len as Integer
+        len <- OS.StringLength(s)
+        Call write_int32(len)
+        Call OS.AppendBytes(buffer, OS.StringToBytes(s))
+    end define
+    Call write_int32(msg.type)
+    Call write_int64(msg.timestamp)
+    Call write_string(msg.sender_username)
+    Call write_string(msg.target_username)
+    Call write_string(msg.content)
+    return buffer
+end procedure
+procedure NetworkLayer.Deserialize(data: ByteArray) -> Message:
+    Declare pos as Integer
+    pos <- 0
+    Define read_int32(out: Ref Integer):
+        if pos + 4 > OS.ByteArrayLength(data):
+            RaiseError("Deserialize: truncated int32")
+        Declare netv as Integer
+        netv <- OS.BytesToInt32(OS.SubArray(data, pos, 4))
+        pos <- pos + 4
+        out <- OS.FromNetworkOrder32(netv)
+    end define
+    Define read_int64(out: Ref Long):
+        if pos + 8 > OS.ByteArrayLength(data):
+            RaiseError("Deserialize: truncated int64")
+        Declare uv as UnsignedLong
+        uv <- 0
+        For i from 0 to 7:
+            uv <- (uv << 8) OR OS.ByteToUnsigned(data[pos + i])
+        end for
+        pos <- pos + 8
+        out <- CastToSigned(uv)
+    end define
+    Define read_string(out: Ref String):
+        Declare len as Integer
+        Call read_int32(len)
+        if len < 0 OR pos + len > OS.ByteArrayLength(data):
+            RaiseError("Deserialize: invalid string length")
+        out <- OS.BytesToString(OS.SubArray(data, pos, len))
+        pos <- pos + len
+    end define
+    Declare msg as Message
+    Declare type_i32 as Integer
+    Call read_int32(type_i32)
+    msg.type <- CastToMessageType(type_i32)
+    Call read_int64(msg.timestamp)
+    Call read_string(msg.sender_username)
+    Call read_string(msg.target_username)
+    Call read_string(msg.content)
+    return msg
+end procedure
+procedure NetworkLayer.StartServer(listen_port: Integer) -> Socket:
+    Declare server_socket as Socket
+    server_socket <- OS.OpenTCPSocket()
+    Call OS.Bind(server_socket, listen_port)
+    Call OS.Listen(server_socket)
+    return server_socket
+end procedure
+procedure NetworkLayer.Accept(server_socket: Socket) -> Socket:
+    Declare client_socket as Socket
+    client_socket <- OS.Accept(server_socket)
+    return client_socket
+end procedure
+procedure NetworkLayer.Connect(server_host: String, server_port: Integer) -> Socket:
+    Declare client_socket as Socket
+    client_socket <- OS.OpenTCPSocket()
+    Call OS.Connect(client_socket, server_host, server_port)
+    return client_socket
+end procedure
+procedure NetworkLayer.SendMessage(socket: Socket, message: Message) -> void:
+    Declare serialized as ByteArray
+    serialized <- Serialize(message)
+    Call OS.Send(socket, serialized)
+end procedure
+procedure NetworkLayer.ReceiveMessage(socket: Socket) -> Message or null:
+    Declare serialized as ByteArray
+    Declare msg as Message
+    serialized <- OS.Receive(socket)
+    if serialized is empty:
+        return null
+    else:
+        msg <- Deserialize(serialized)
+        return msg
+    end if
+end procedure
+procedure NetworkLayer.Close(socket: Socket) -> void:
+    Call OS.Close(socket)
+end procedure
+@@ FILE: CLICHATROOM/services.cpp
+Declare InternalMap as Map<String, Tuple<User, Socket>>
+InternalMap <- new Map<String, Tuple<User, Socket>>()
+procedure UserManager.Authenticate(client_socket: Socket) -> User or null:
+    Declare retries as Integer
+    Declare prompt as Message
+    Declare reply as Message or null
+    Declare username as String
+    Declare is_unique as Boolean
+    Declare user as User
+    retries <- 0
+    Loop while retries < N:
+        prompt <- new Message
+        prompt.type <- COMMAND_RESPONSE
+        prompt.timestamp <- Now()
+        prompt.sender_username <- "Server"
+        prompt.target_username <- ""
+        prompt.content <- "ENTER_USERNAME"
+        Call NetworkLayer.SendMessage(client_socket, prompt)
+        reply <- NetworkLayer.ReceiveMessage(client_socket)
+        if reply is null:
+            return null
+        end if
+        username <- reply.content
+        is_unique <- UserManager.CheckUniqueness(username)
+        if is_unique = true:
+            user <- new User
+            user.id <- GetSocketId(client_socket)
+            user.username <- username
+            user.connected <- true
+            user.joined_at <- Now()
+            Call UserManager.AddUser(user, client_socket)
+            prompt <- new Message
+            prompt.type <- COMMAND_RESPONSE
+            prompt.timestamp <- Now()
+            prompt.sender_username <- "Server"
+            prompt.target_username <- ""
+            prompt.content <- "USERNAME_ACCEPTED"
+            Call NetworkLayer.SendMessage(client_socket, prompt)
+            return user
+        else:
+            prompt <- new Message
+            prompt.type <- COMMAND_RESPONSE
+            prompt.timestamp <- Now()
+            prompt.sender_username <- "Server"
+            prompt.target_username <- ""
+            prompt.content <- "USERNAME_TAKEN"
+            Call NetworkLayer.SendMessage(client_socket, prompt)
+        end if
+        retries <- retries + 1
+    end Loop
+    prompt <- new Message
+    prompt.type <- COMMAND_RESPONSE
+    prompt.timestamp <- Now()
+    prompt.sender_username <- "Server"
+    prompt.target_username <- ""
+    prompt.content <- "AUTH_FAILED"
+    Call NetworkLayer.SendMessage(client_socket, prompt)
+    return null
+end procedure
+procedure UserManager.AddUser(user: User, client_socket: Socket) -> void:
+    Declare pair as Tuple<User, Socket>
+    pair <- (user, client_socket)
+    Call InternalMap.Put(user.username, pair)
+end procedure
+procedure UserManager.RemoveUser(username: String) -> void:
+    Call InternalMap.Remove(username)
+end procedure
+procedure UserManager.CheckUniqueness(username: String) -> Boolean:
+    if InternalMap.Contains(username) = true:
+        return false
+    else:
+        return true
+    end if
+end procedure
+procedure UserManager.GetSocket(username: String) -> Socket or null:
+    Declare pair as Tuple<User, Socket> or null
+    pair <- InternalMap.Get(username)
+    if pair exists:
+        return pair.socket
+    else:
+        return null
+    end if
+end procedure
+procedure UserManager.GetAllUsernames() -> Sequence<String>:
+    Declare names as Sequence<String>
+    names <- InternalMap.Keys()
+    return names
+end procedure
+procedure UserManager.ForEachUserSocket(callback: Function(Socket) -> void) -> void:
+    Declare values as Sequence<Tuple<User, Socket>>
+    Declare i as Integer
+    Declare pair as Tuple<User, Socket>
+    values <- InternalMap.Values()
+    i <- 0
+    Loop while i < Length(values):
+        pair <- values[i]
+        Call callback(pair.socket)
+        i <- i + 1
+    end Loop
+end procedure
+procedure CommandProcessor.Process(msg: Message, client_socket: Socket) -> String:
+    Declare names as Sequence<String>
+    Declare content as String
+    Declare resp as Message
+    Declare ack as Message
+    Declare err as Message
+    if msg.type = USER_LIST_REQUEST:
+        names <- UserManager.GetAllUsernames()
+        content <- Join(names, ",")
+        resp <- new Message
+        resp.type <- USER_LIST_RESPONSE
+        resp.timestamp <- Now()
+        resp.sender_username <- "Server"
+        resp.target_username <- ""
+        resp.content <- content
+        Call NetworkLayer.SendMessage(client_socket, resp)
+        Call LoggingService.LogFromMessage(resp)
+        return "CONTINUE"
+    else if msg.type = PRIVATE_MESSAGE:
+        Call MessageRouter.SendPrivate(msg)
+        Call LoggingService.LogFromMessage(msg)
+        return "CONTINUE"
+    else if msg.type = PUBLIC_MESSAGE:
+        Call MessageRouter.BroadcastPublic(msg)
+        Call LoggingService.LogFromMessage(msg)
+        return "CONTINUE"
+    else if msg.type = COMMAND_RESPONSE and msg.content = "BYE":
+        ack <- new Message
+        ack.type <- COMMAND_RESPONSE
+        ack.timestamp <- Now()
+        ack.sender_username <- "Server"
+        ack.target_username <- ""
+        ack.content <- "GOODBYE"
+        Call NetworkLayer.SendMessage(client_socket, ack)
+        return "DISCONNECT"
+    else:
+        err <- new Message
+        err.type <- COMMAND_RESPONSE
+        err.timestamp <- Now()
+        err.sender_username <- "Server"
+        err.target_username <- ""
+        err.content <- "UNKNOWN_COMMAND"
+        Call NetworkLayer.SendMessage(client_socket, err)
+        return "CONTINUE"
+    end if
+end procedure
+procedure MessageRouter.BroadcastPublic(msg: Message) -> void:
+    Declare sockets as Sequence<Socket>
+    Declare i as Integer
+    Declare s as Socket
+    sockets <- MessageRouter.CollectAllSockets()
+    i <- 0
+    Loop while i < Length(sockets):
+        s <- sockets[i]
+        Call NetworkLayer.SendMessage(s, msg)
+        i <- i + 1
+    end Loop
+end procedure
+procedure MessageRouter.SendPrivate(msg: Message) -> void:
+    Declare target_socket as Socket or null
+    Declare notify as Message
+    Declare sender_socket as Socket or null
+    target_socket <- UserManager.GetSocket(msg.target_username)
+    if target_socket is not null:
+        Call NetworkLayer.SendMessage(target_socket, msg)
+    else:
+        notify <- new Message
+        notify.type <- COMMAND_RESPONSE
+        notify.timestamp <- Now()
+        notify.sender_username <- "Server"
+        notify.target_username <- ""
+        notify.content <- "USER_NOT_FOUND:" + msg.target_username
+
+        sender_socket <- UserManager.GetSocket(msg.sender_username)
+        if sender_socket is not null:
+            Call NetworkLayer.SendMessage(sender_socket, notify)
+        end if
+    end if
+end procedure
+procedure MessageRouter.CollectAllSockets() -> Sequence<Socket>:
+    Declare sockets as Sequence<Socket>
+    sockets <- new Sequence<Socket>()
+    Call UserManager.ForEachUserSocket(
+        callback = (s: Socket) => sockets.Add(s)
+    )
+    return sockets
+end procedure
+procedure AnnouncementService.Broadcast(text: String) -> void:
+    Declare msg as Message
+    msg <- new Message
+    msg.type <- SYSTEM_ANNOUNCEMENT
+    msg.timestamp <- Now()
+    msg.sender_username <- "Server"
+    msg.target_username <- ""
+    msg.content <- text
+    Call MessageRouter.BroadcastPublic(msg)
+    Call LoggingService.LogFromMessage(msg)
+end procedure
+Declare current_log_file as String
+current_log_file <- "chat_history.log"   # default; overwritten by Initialize
+procedure LoggingService.Initialize(log_file_name: String) -> void:
+    current_log_file <- log_file_name
+    Call File.OpenAppend(current_log_file)   # Ensure file exists/opened by OS
+end procedure
+procedure LoggingService.LogFromMessage(msg: Message) -> void:
+    Declare entry as LogEntry
+    entry <- new LogEntry
+    entry.timestamp <- msg.timestamp
+    entry.event_type <- msg.type
+    entry.actor <- msg.sender_username
+    entry.target <- msg.target_username
+    entry.content <- msg.content
+    Call LoggingService.Write(entry)
+end procedure
+procedure LoggingService.LogSystem(text: String) -> void:
+    Declare entry as LogEntry
+    entry <- new LogEntry
+    entry.timestamp <- Now()
+    entry.event_type <- SYSTEM_ANNOUNCEMENT
+    entry.actor <- "Server"
+    entry.target <- ""
+    entry.content <- text
+    Call LoggingService.Write(entry)
+end procedure
+procedure LoggingService.Write(entry: LogEntry) -> void:
+    Declare line as String
+    line <- Format(entry.timestamp, entry.event_type, entry.actor, entry.target, entry.content)
+    Call File.AppendLine(current_log_file, line)
+end procedure
+@@ FILE: CLICHATROOM/server.cpp
+procedure ClientHandler.ServeClient(client_socket: Socket) -> void:
+    Declare user as User or null
+    Declare joinMsg as Message
+    Declare leaveMsg as Message
+    Declare incoming as Message or null
+    Declare result as String
+    user <- UserManager.Authenticate(client_socket)
+    if user is null:
+        Call NetworkLayer.Close(client_socket)
+        return
+    end if
+    joinMsg <- new Message
+    joinMsg.type <- USER_JOINED
+    joinMsg.timestamp <- Now()
+    joinMsg.sender_username <- user.username
+    joinMsg.target_username <- ""
+    joinMsg.content <- user.username + " joined"
+    Call MessageRouter.BroadcastPublic(joinMsg)
+    Call LoggingService.LogFromMessage(joinMsg)
+    Loop while user.connected = true:
+        incoming <- NetworkLayer.ReceiveMessage(client_socket)
+        if incoming is null:
+            Break
+        else:
+            incoming.sender_username <- user.username
+            if incoming.timestamp is empty:
+                incoming.timestamp <- Now()
+            end if
+            result <- CommandProcessor.Process(incoming, client_socket)
+            if result = "DISCONNECT":
+                Break
+            end if
+        end if
+    end Loop
+    Call UserManager.RemoveUser(user.username)
+    leaveMsg <- new Message
+    leaveMsg.type <- USER_LEFT
+    leaveMsg.timestamp <- Now()
+    leaveMsg.sender_username <- user.username
+    leaveMsg.target_username <- ""
+    leaveMsg.content <- user.username + " left"
+    Call MessageRouter.BroadcastPublic(leaveMsg)
+    Call LoggingService.LogFromMessage(leaveMsg)
+    Call NetworkLayer.Close(client_socket)
+end procedure
+procedure ConnectionManager.Run(server_socket: Socket) -> void:
+    Declare client_socket as Socket
+    Loop forever:
+        client_socket <- NetworkLayer.Accept(server_socket)
+        if client_socket is not null:
+            Call SpawnThread(ClientHandler.ServeClient, client_socket)
+        else:
+            Call LoggingService.LogSystem("Accept failed")
+        end if
+    end Loop
+end procedure
+procedure ConnectionManager.ShutdownAll() -> void:
+    Call AnnouncementService.Broadcast("Server is shutting down")
+    Call UserManager.ForEachUserSocket(NetworkLayer.Close)
+    Call LoggingService.LogSystem("Server shutdown broadcasted")
+end procedure
+Declare server_socket as Socket
+procedure StartServerMain(port: Integer) -> void:
+    Call LoggingService.Initialize("chat_history.log")
+    server_socket <- NetworkLayer.StartServer(port)
+    Call AnnouncementService.Broadcast("Welcome to the chat room!")
+    Call RegisterSignalHandler(SIGINT, GracefulShutdown)
+    Call ConnectionManager.Run(server_socket)
+end procedure
+procedure GracefulShutdown() -> void:
+    Call ConnectionManager.ShutdownAll()
+    Call NetworkLayer.Close(server_socket)
+    Exit program
+end procedure
+@@ FILE: CLICHATROOM/client.cpp
+procedure ClientCLI.RunClient(server_host: String, server_port: Integer) -> void:
+    Declare socket as Socket
+    Declare prompt as Message or null
+    Declare username as String
+    socket <- NetworkLayer.Connect(server_host, server_port)
+    Loop forever:
+        prompt <- NetworkLayer.ReceiveMessage(socket)
+        if prompt is null:
+            Call Console.Print("Connection closed during authentication.")
+            Call NetworkLayer.Close(socket)
+            return
+        end if
+        if prompt.content = "ENTER_USERNAME":
+            Call Console.Print("Please enter your username:")
+            username <- Console.ReadLine()
+            Call NetworkLayer.SendMessage(socket, Message{
+                type: COMMAND_RESPONSE,
+                timestamp: Now(),
+                sender_username: "",
+                target_username: "",
+                content: username
+            })
+        else if prompt.content = "USERNAME_ACCEPTED":
+            Break
+        else if prompt.content = "USERNAME_TAKEN":
+            Call Console.Print("Username taken. Try again.")
+        else if prompt.content = "AUTH_FAILED":
+            Call Console.Print("Authentication failed.")
+            Call NetworkLayer.Close(socket)
+            return
+        else:
+            # Ignore unrelated messages during handshake
+            continue
+        end if
+    end Loop
+    Call SpawnThread(ClientCLI.ReceiveLoop, socket)
+    Call ClientCLI.InputLoop(socket)
+end procedure
+procedure ClientCLI.ReceiveLoop(socket: Socket) -> void:
+    Declare msg as Message or null
+    Loop forever:
+        msg <- NetworkLayer.ReceiveMessage(socket)
+        if msg is null:
+            Call Console.Print("Disconnected from server.")
+            return
+        end if
+        if msg.type = COMMAND_RESPONSE and msg.content = "GOODBYE":
+            return
+        else:
+            if msg.type = USER_LIST_RESPONSE:
+                Call Console.Print("Online: " + msg.content)
+            else if msg.type = SYSTEM_ANNOUNCEMENT:
+                Call Console.Print("[SERVER] " + msg.content)
+            else if msg.type = PRIVATE_MESSAGE:
+                Call Console.Print("[PM from " + msg.sender_username + "] " + msg.content)
+            else if msg.type = PUBLIC_MESSAGE:
+                Call Console.Print(msg.sender_username + ": " + msg.content)
+            else:
+                Call Console.Print("[Info] " + msg.content)
+            end if
+        end if
+    end Loop
+end procedure
+procedure ClientCLI.InputLoop(socket: Socket) -> void:
+    Declare line as String
+    Declare target as String
+    Declare body as String
+    Loop forever:
+        line <- Console.ReadLine()
+        if line is empty:
+            continue
+        end if
+        if line = "/bye":
+            Call NetworkLayer.SendMessage(socket, Message{
+                type: COMMAND_RESPONSE,
+                timestamp: Now(),
+                sender_username: "",
+                target_username: "",
+                content: "BYE"
+            })
+            Call NetworkLayer.Close(socket)
+            return
+        else if line = "/list":
+            Call NetworkLayer.SendMessage(socket, Message{
+                type: USER_LIST_REQUEST,
+                timestamp: Now(),
+                sender_username: "",
+                target_username: "",
+                content: ""
+            })
+        else if StartsWith(line, "@") = true:
+            target <- ParseBetween(line, "@", " ")
+            body <- RemainderAfterFirstSpace(line)
+            Call NetworkLayer.SendMessage(socket, Message{
+                type: PRIVATE_MESSAGE,
+                timestamp: Now(),
+                sender_username: "",
+                target_username: target,
+                content: body
+            })
+        else:
+            Call NetworkLayer.SendMessage(socket, Message{
+                type: PUBLIC_MESSAGE,
+                timestamp: Now(),
+                sender_username: "",
+                target_username: "",
+                content: line
+            })
+        end if
+    end Loop
+end procedure
+<separate-line>
